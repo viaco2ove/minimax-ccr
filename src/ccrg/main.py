@@ -593,6 +593,13 @@ def _wrap_with_concurrency(gen_factory, request_id: str):
     return _wrapped()
 
 
+def _error_brief(e: Exception) -> str:
+    """异常摘要：str 为空的传输层异常（如 httpx.ReadError('')/ReadTimeout('')）补上类名，
+    避免把空白错误消息透传给客户端。"""
+    s = str(e)
+    return s if s else f"{type(e).__name__} (no message)"
+
+
 async def _handle_request(request: Request) -> Response:
     """处理 /v1/messages 请求"""
     request_id = f"req_{uuid.uuid4().hex[:8]}"
@@ -808,7 +815,7 @@ async def _handle_request(request: Request) -> Response:
     # 所有 provider 都失败
     latency = time.time() - start_time
     logger.error(f"[{request_id}] All providers failed after {latency:.3f}s")
-    error_msg = str(last_error) if last_error else "All providers failed"
+    error_msg = _error_brief(last_error) if last_error else "All providers failed"
     return JSONResponse(
         status_code=502,
         content={"error": {"type": "upstream_error", "message": error_msg}}
@@ -977,7 +984,7 @@ async def _handle_streaming_with_fallback(
         # 所有 provider 都失败
         latency = time.time() - start_time
         logger.error(f"[{request_id}] All streaming providers failed after {latency:.3f}s")
-        error_msg = str(last_error) if last_error else "All providers failed"
+        error_msg = _error_brief(last_error) if last_error else "All providers failed"
         error_json = json.dumps({"type": "error", "error": {"type": "api_error", "message": error_msg}})
         yield f"event: error\ndata: {error_json}\n\n".encode("utf-8")
 
@@ -2780,7 +2787,8 @@ async def _handle_workflow(request: Request, body: dict, request_id: str) -> Res
 
         except Exception as e:
             # 非HTTPStatusError 的其他异常 → 也抛出，让调用方 fallback
-            logger.warning(f"[{request_id}] {prov_name} streaming failed: {e}")
+            # 传输层异常（httpx.ReadError('')/ReadTimeout('')）str 为空，补上异常类名避免日志空白
+            logger.warning(f"[{request_id}] {prov_name} streaming failed: {type(e).__name__}: {e!r}")
             if _usage_stats:
                 _usage_stats.record(
                     provider=prov_name, model=model,
@@ -2937,7 +2945,7 @@ async def _handle_workflow(request: Request, body: dict, request_id: str) -> Res
             return
 
         except Exception:
-            error_msg = str(last_error) if last_error else f"All {len(route_list)} providers failed"
+            error_msg = _error_brief(last_error) if last_error else f"All {len(route_list)} providers failed"
             logger.error(f"[{request_id}] {error_msg}")
             yield _make_streaming_error_sse({"error": {"type": last_error_type, "message": error_msg}})
 

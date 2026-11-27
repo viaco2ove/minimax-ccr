@@ -128,6 +128,11 @@ class AnthropicSSEConverter:
         elif chunk_type == "message_delta":
             self.stop_reason = chunk.get("delta", {}).get("stop_reason")
             usage = chunk.get("usage", {})
+            # MiniMax 等 Anthropic 兼容接口把完整 usage 放在 message_delta 里
+            # （message_start 的 usage 常为空或 input_tokens=0），必须在这里补取，
+            # 否则 get_usage() 的 input_tokens 永远是 0。
+            if usage.get("input_tokens"):
+                self.input_tokens = usage["input_tokens"]
             if usage.get("output_tokens"):
                 self.output_tokens = usage["output_tokens"]
 
@@ -139,6 +144,10 @@ class AnthropicSSEConverter:
         elif chunk_type == "message_stop":
             self.has_sent_message_stop = True
             # 不需要转发，已在 _build_message_stop_sequence 中处理
+            return []
+
+        elif chunk_type == "ping":
+            # Anthropic SSE 保活事件（长预填充/长思考期间发送），规范化输出里无需转发
             return []
 
         else:

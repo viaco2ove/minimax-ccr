@@ -257,6 +257,9 @@ class AnthropicToOpenAISSEConverter:
             events.extend(self._handle_content_block_stop(chunk))
         elif chunk_type == "message_delta":
             events.extend(self._handle_message_delta(chunk))
+        elif chunk_type == "ping":
+            # Anthropic 兼容端点的 SSE 保活事件（长预填充/长思考期间发送），OpenAI 格式无对应物，直接丢弃
+            verbose_log("CONVERTER", "ping keepalive, dropped")
         else:
             logger.warning(f"[CONVERTER] Unknown chunk type: {chunk_type}")
         verbose_log("CONVERTER", f"Produced {len(events)} events")

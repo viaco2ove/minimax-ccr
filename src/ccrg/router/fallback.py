@@ -13,6 +13,8 @@ debug 日志仅在 log_level == "debug" 时输出。
 import logging
 from typing import AsyncGenerator, Optional
 
+import httpx
+
 from .req_cli_pre import clean_request
 
 # 使用 "ccrg" namespace，与 main.py 一致，确保 debug 日志能正确输出
@@ -137,37 +139,52 @@ class FallbackRouter:
                 if msgs_preview:
                     logger.debug(f"[FallbackRouter] [ReqCleanEmpty] 清理空字符 before route={route}, empty_blocks={msgs_preview}")
 
-            had_chunk = False
-            try:
-                # 预处理：清理空字符后再发送
-                cleaned_msgs = clean_request({"messages": msgs}, self.request_id, route).get("messages", msgs)
-                async for chunk in call_fn(route, cleaned_msgs, self.step_name):
-                    had_chunk = True
-                    yield chunk
+            # 同一 provider 的原地重试：传输层异常（如长预填充期间无数据流动被链路 RST 掐断）
+            # 且尚未向客户端产出任何 chunk 时，重发一次同一 provider。
+            # 一旦已有产出则绝不重试，避免向客户端重复输出。
+            route_attempts = 0
+            while True:
+                had_chunk = False
+                try:
+                    # 预处理：清理空字符后再发送
+                    cleaned_msgs = clean_request({"messages": msgs}, self.request_id, route).get("messages", msgs)
+                    async for chunk in call_fn(route, cleaned_msgs, self.step_name):
+                        had_chunk = True
+                        yield chunk
 
-                # async for 正常结束 = provider 返回 200 = 成功
-                logger.debug(f"[FallbackRouter] [RESULT] [STATUS] 200 OK")
-                logger.debug(f"[FallbackRouter] [{self.request_id}] {self.step_name} succeeded with {route}")
-                return
+                    # async for 正常结束 = provider 返回 200 = 成功
+                    logger.debug(f"[FallbackRouter] [RESULT] [STATUS] 200 OK")
+                    logger.debug(f"[FallbackRouter] [{self.request_id}] {self.step_name} succeeded with {route}")
+                    # 正常结束但没有 chunk → stream 为空/解析失败，主动触发 fallback
+                    if not had_chunk:
+                        logger.warning(f"[{self.request_id}] {route} returned 200 but produced no chunks, trying next...")
+                        break
+                    return
 
-            except Exception as e:
-                error_msg = str(e)
-                if "429" in error_msg or "rate limit" in error_msg.lower():
-                    error_type = "rate_limit_exceeded"
-                elif "context length" in error_msg.lower():
-                    error_type = "context_length_exceeded"
-                else:
-                    error_type = "provider_error"
+                except Exception as e:
+                    route_attempts += 1
+                    # 传输层异常（ReadError/ReadTimeout 等，str 常为空）且没产出任何 chunk：原地重试一次
+                    if (route_attempts == 1 and not had_chunk
+                            and isinstance(e, httpx.TransportError)):
+                        logger.warning(
+                            f"[{self.request_id}] {route} transport error before first chunk "
+                            f"({type(e).__name__}), retrying same route once"
+                        )
+                        continue
 
-                logger.debug(f"[FallbackRouter] [RESULT] [STATUS] ERROR: {error_type}")
-                logger.debug(f"[FallbackRouter] [CHECK_RESULT] [NEET_NEXT] True [WHY] {error_msg}")
-                logger.warning(f"[{self.request_id}] {route} failed for {self.step_name}: {e}, trying next...")
-                continue
+                    # 空消息异常（如 httpx.ReadError('')）补上异常类名，避免日志只剩空白
+                    error_msg = str(e) or f"{type(e).__name__} (no message)"
+                    if "429" in error_msg or "rate limit" in error_msg.lower():
+                        error_type = "rate_limit_exceeded"
+                    elif "context length" in error_msg.lower():
+                        error_type = "context_length_exceeded"
+                    else:
+                        error_type = "provider_error"
 
-            # 正常结束但没有 chunk → stream 为空/解析失败，主动触发 fallback
-            if not had_chunk:
-                logger.warning(f"[{self.request_id}] {route} returned 200 but produced no chunks, trying next...")
-                continue
+                    logger.debug(f"[FallbackRouter] [RESULT] [STATUS] ERROR: {error_type}")
+                    logger.debug(f"[FallbackRouter] [CHECK_RESULT] [NEET_NEXT] True [WHY] {error_msg}")
+                    logger.warning(f"[{self.request_id}] {route} failed for {self.step_name}: {type(e).__name__}: {e!r}, trying next...")
+                    break
 
         logger.error(f"[FallbackRouter] All {len(self.route_list)} providers failed for {self.step_name}")
         logger.error(f"[{self.request_id}] All {len(self.route_list)} providers failed for {self.step_name}")
